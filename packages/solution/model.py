@@ -35,47 +35,89 @@ class MLModel:
     def _apply_nms(self, raw: np.ndarray, iou_thr: float = 0.45) -> np.ndarray:
         """
         Apply Non-Maximum Suppression to the raw YOLO anchor output.
-        raw: [4+C, anchors] - once transposed to [anchors, 4+C] the columns are: cx, cy, w, h, score_class0, ...
-             (pixel coordinates in input image space)
-        Returns [M, 6]  (x1, y1, x2, y2, score, class_id).
+        raw: [4+C, anchors] -> transposed to [anchors, 4+C]: cx, cy, w, h, score_class0, ...
+        Returns [M, 6] (x1, y1, x2, y2, score, class_id).
         """
+        # 1. Trasponi in [anchors, 4+C] ed estrai coordinate e punteggi delle classi
+        preds = raw.T
+        cx = preds[:, 0]
+        cy = preds[:, 1]
+        w = preds[:, 2]
+        h = preds[:, 3]
+        class_scores = preds[:, 4:]
 
-        # TODO 1. Transpose raw to [anchors, 4+C]
-        #         Extract cx, cy, w, h (columns 0-3) and class scores (columns 4+).
-        #         Hint: class_scores.argmax(axis=1) gives the most-likely class per anchor,
-        #               index into the scores array to get the winning score.
-        #      2. Filter anchors below CONF_THRESHOLD
-        #         If nothing passes the threshold, return np.zeros((0, 6), np.float32).
-        #      3. Convert center format to corner format:
-        #         cx/cy/w/h to x1/y1/x2/y2
-        #      4. Run cv2.dnn.NMSBoxes to suppress overlapping boxes
-        #         It expects boxes as a list of [x1, y1, w, h] (NOT x2/y2).
-        #         If no boxes survive, return np.zeros((0, 6), np.float32).
-        #      5. Assemble the surviving detections into an [M, 6] array:
-        #         columns: x1, y1, x1+w, y1+h, score, class_id
+        class_ids = class_scores.argmax(axis=1)
+        scores = class_scores[np.arange(len(class_scores)), class_ids]
 
-        return np.zeros((0, 6), np.float32)
+        # 2. Filtra le ancore sotto la soglia CONF_THRESHOLD
+        mask = scores >= CONF_THRESHOLD
+        if not np.any(mask):
+            return np.zeros((0, 6), np.float32)
 
-    def _should_stop(self, detections: np.ndarray): 
-        
+        cx = cx[mask]
+        cy = cy[mask]
+        w = w[mask]
+        h = h[mask]
+        scores = scores[mask]
+        class_ids = class_ids[mask]
+
+        # 3. Converti da formato centro (cx, cy, w, h) a formato angolo alto-sinistra (x1, y1)
+        x1 = cx - w / 2.0
+        y1 = cy - h / 2.0
+
+        # 4. Esegui NMS con cv2.dnn.NMSBoxes (vuole [x1, y1, w, h])
+        boxes = np.stack([x1, y1, w, h], axis=1).tolist()
+        indices = cv2.dnn.NMSBoxes(
+            boxes, scores.tolist(), CONF_THRESHOLD, iou_thr
+        )
+
+        if len(indices) == 0:
+            return np.zeros((0, 6), np.float32)
+
+        indices = np.array(indices).flatten()
+
+        # 5. Assembla l'output finale [M, 6]: x1, y1, x2, y2, score, class_id
+        kept_x1 = x1[indices]
+        kept_y1 = y1[indices]
+        kept_x2 = kept_x1 + w[indices]
+        kept_y2 = kept_y1 + h[indices]
+        kept_scores = scores[indices]
+        kept_classes = class_ids[indices]
+
+        return np.stack(
+            [kept_x1, kept_y1, kept_x2, kept_y2, kept_scores, kept_classes], axis=1
+        ).astype(np.float32)
+
+
+    def _should_stop(self, detections: np.ndarray):
         stop = False
 
         for x1, y1, x2, y2, score, _ in detections:
+            # 1. Ignora detection con confidenza inferiore a CONF_THRESHOLD
+            if score < CONF_THRESHOLD:
+                continue
 
-            print(f"Detection: {x1}-{x2}, {y1}-{y2}, {score}")
-            # TODO we don't want to consider detections with confidence (score) below CONF_THRESHOLD (a value you should set in config.py)
+            # 2. Prendi il punto centrale in basso del bounding box (dove tocca terra)
+            u = float((x1 + x2) / 2.0)
+            v = float(y2)
+            pix = Pixel(x=u, y=v)
 
+            # Proietta il pixel nel vettore 3D e poi sul piano del pavimento
+            vec = self.ground_projector.camera.pixel2vector(pix)
+            ground_point = self.ground_projector.vector2ground(vec)
 
-            # TODO we want to stop if there is a duckie closer than STOP_DISTANCE away
-            # To calculate if the duckie is too close we need to convert the pixel coordinates to 
-            # world coordinates. To do so you can use the `self.ground_projector` object which has
-            # loaded the camera extrinsic calibration
-            # Specifically, if you want to project an object of type `pix = Pixel(x=u, y=v)` to a ground plane
-            # point, you can first convert it to a vector (`vec = self.ground_projector.camera.pixel2vector(pix)`) and
-            # then you can intersect that vector with the ground plane (`self.ground_projector.vector2ground(vec)`). 
-            # That will be the point on the ground plane corresponding to the input pixel. 
+            if ground_point is None:
+                continue
+
+            # Distanza euclidea sul pavimento dal robot (in metri)
+            dist = np.hypot(ground_point.x, ground_point.y)
+
+            if dist < STOP_DISTANCE:
+                stop = True
+                break
 
         return stop
+
 
     def _preprocess(self, img_bgr):
         h, w = img_bgr.shape[:2]
